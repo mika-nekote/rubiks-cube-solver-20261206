@@ -456,6 +456,12 @@ class Searcher {
   p2Len = 0;
   // Phase-1 path and the best complete solution of the current view.
   p1Path = new Int8Array(20);
+  // Per-depth move-ordering scratch (rows indexed by current path length).
+  o1M = Array.from({ length: 20 }, () => new Int8Array(18));
+  o1T = Array.from({ length: 20 }, () => new Int32Array(18));
+  o1F = Array.from({ length: 20 }, () => new Int32Array(18));
+  o1S = Array.from({ length: 20 }, () => new Int32Array(18));
+  o1H = Array.from({ length: 20 }, () => new Int8Array(18));
   bestMoves: number[] | null = null;
   bestLen = 99;
   cap = 99; // a new solution must be strictly shorter than cap
@@ -535,6 +541,12 @@ class Searcher {
     }
     const h = Math.max(tb.pruneTS[twist * N_SLICE + slice], tb.pruneFS[flip * N_SLICE + slice]);
     if (h > depth) return;
+    // Order children by their phase-1 heuristic so the DFS reaches
+    // promising G1 leaves first; when the node budget cuts a depth level
+    // short, the leaves already visited are the good ones. Scratch rows
+    // are per-depth so recursion cannot clobber a parent's ordering.
+    const rowM = this.o1M[len], rowT = this.o1T[len], rowF = this.o1F[len], rowS = this.o1S[len], rowH = this.o1H[len];
+    let cnt = 0;
     for (const m of ALL_MOVES) {
       if (!this.moveAllowed(m, prevFace)) continue;
       // The last phase-1 move must be a quarter turn of R, F, L or B: a
@@ -544,12 +556,22 @@ class Searcher {
         const face = (m / 3) | 0;
         if (m % 3 === 1 || face === 0 || face === 3) continue;
       }
-      this.p1Path[len] = m;
-      this.dfs1(
-        root,
-        tb.twistMove[twist * 18 + m], tb.flipMove[flip * 18 + m], tb.sliceMove[slice * 18 + m],
-        depth - 1, (m / 3) | 0, len + 1,
-      );
+      const tt = tb.twistMove[twist * 18 + m];
+      const ff = tb.flipMove[flip * 18 + m];
+      const ss = tb.sliceMove[slice * 18 + m];
+      const ch = Math.max(tb.pruneTS[tt * N_SLICE + ss], tb.pruneFS[ff * N_SLICE + ss]);
+      if (ch > depth - 1) continue;
+      let j = cnt++;
+      while (j > 0 && rowH[j - 1] > ch) {
+        rowH[j] = rowH[j - 1]; rowM[j] = rowM[j - 1];
+        rowT[j] = rowT[j - 1]; rowF[j] = rowF[j - 1]; rowS[j] = rowS[j - 1];
+        j--;
+      }
+      rowH[j] = ch; rowM[j] = m; rowT[j] = tt; rowF[j] = ff; rowS[j] = ss;
+    }
+    for (let i = 0; i < cnt; i++) {
+      this.p1Path[len] = rowM[i];
+      this.dfs1(root, rowT[i], rowF[i], rowS[i], depth - 1, (rowM[i] / 3) | 0, len + 1);
       if (this.outOfBudget) return;
     }
   }
@@ -573,16 +595,27 @@ class Searcher {
   }
 }
 
-// Solve one cube over its six views with a shared total node budget.
-// Views run in a fixed order; a solution found in one view lowers the cap
-// every later view has to beat.
+// Solve one cube with a shared total node budget, in three fixed stages:
+// (1) the six symmetry views of the cube itself, (2) the same search on
+// the cube with one pre-move applied. A pre-move
+// changes which two-phase decomposition is cheapest: if m solves into a
+// state whose solution is S, then m followed by S solves the original.
+// Every stage lowers the cap the next one has to beat, and all budgets
+// are node counts, so the output is deterministic.
 function solveCube(tb: Tables, original: Cubie, totalBudget: number): number[] | null {
   const searcher = new Searcher(tb);
   const facelets = renderFacelets(original);
   let best: number[] | null = null;
   let cap = 26;
-  const perView = Math.max(1, (totalBudget / 6) | 0);
-  for (let view = 0; view < 6; view++) {
+  const accept = (moves: number[]): void => {
+    if (best === null || moves.length < best.length) {
+      best = moves;
+      cap = moves.length;
+    }
+  };
+
+  const perView = Math.max(1, (totalBudget * 0.70 / 6) | 0);
+  for (let view = 0; view < 6 && cap > 14; view++) {
     const rotations = view % 3;
     const inverted = view >= 3;
     let s = facelets;
@@ -595,13 +628,24 @@ function solveCube(tb: Tables, original: Cubie, totalBudget: number): number[] |
       let moves = inverted ? invertMoves(found) : found.slice();
       for (let k = 0; k < rotations; k++)
         moves = moves.map((m) => ROT_FACE_BACK[(m / 3) | 0] * 3 + (m % 3));
-      if (best === null || moves.length < best.length) {
-        best = moves;
-        cap = moves.length;
-        if (cap <= 14) break; // at the lowest par in play; cannot improve meaningfully
-      }
+      accept(moves);
     }
   }
+
+  // Stage 2: one pre-move, plain orientation only.
+  if (cap > 15) {
+    const perPre = Math.max(1, (totalBudget * 0.30 / 18) | 0);
+    for (let m = 0; m < 18 && cap > 15; m++) {
+      const state: Cubie = {
+        cp: original.cp.slice(), co: original.co.slice(),
+        ep: original.ep.slice(), eo: original.eo.slice(),
+      };
+      applyMove(state.cp, state.co, state.ep, state.eo, m);
+      const found = searcher.searchView(state, cap - 1, perPre);
+      if (found !== null) accept([m, ...found]);
+    }
+  }
+
   return best;
 }
 
@@ -611,7 +655,7 @@ function solveCube(tb: Tables, original: Cubie, totalBudget: number): number[] |
 // views, so the output bytes are identical on every run.
 // ---------------------------------------------------------------------------
 
-const NODES_PER_CUBE = 20_000_000;
+const NODES_PER_CUBE = 6_000_000;
 
 function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
